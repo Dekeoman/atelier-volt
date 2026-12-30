@@ -1,0 +1,27 @@
+# Dépendances et builds
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Journaux et fichiers temporaires
+*.log
+.DS_Store
+Thumbs.db
+
+# Éditeurs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Secrets (ne jamais versionner)
+.env
+.env.*
+!.env.example
+
+*.tsbuildinfo
+
+# Icônes générées depuis icon.svg par la CI / tauri icon
+src-tauri/icons/*.png
+src-tauri/icons/*.ico
+src-tauri/icons/*.icns
