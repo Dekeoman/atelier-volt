@@ -41,15 +41,21 @@ export function isConducting(
   state: ComponentState | undefined,
   supply: SupplyState,
 ): boolean {
-  if (!state || !state.present || state.faulty) return false;
+  if (!state || !state.present) return false;
+  // Condensateur « sec » : il conduit encore, mais avec une résistance série
+  // énorme (voir conductanceOf) — le DC s'effondre et l'ondulation explose.
+  if (state.faulty && component.kind !== "capacitor") return false;
   if (!state.soldered[0] || !state.soldered[1]) return false;
   if (component.kind === "switch") return supply.switchOn;
-  if (component.kind === "led" && state.reversed) return false;
+  // Composant polarisé monté à l'envers (LED, condensateur, transistor) :
+  // il ne conduit pas dans ce modèle simplifié.
+  if (component.polarized && state.reversed) return false;
   return true;
 }
 
-function conductanceOf(component: CircuitComponent): number {
-  return 1 / Math.max(component.value, 1e-6);
+function conductanceOf(component: CircuitComponent, state?: ComponentState): number {
+  if (component.kind === "capacitor" && state?.faulty) return 1 / 2000; // ESR d'un condensateur sec
+  return 1 / Math.max(component.resistance ?? component.value, 1e-6);
 }
 
 /** Résolution d'un système linéaire dense par élimination de Gauss avec pivot partiel. */
@@ -110,7 +116,7 @@ export function simulate(
   for (const component of circuit.components) {
     if (component.kind === "source") continue;
     if (!isConducting(component, states[component.id], supply)) continue;
-    stampConductance(component.nodeA, component.nodeB, conductanceOf(component));
+    stampConductance(component.nodeA, component.nodeB, conductanceOf(component, states[component.id]));
   }
 
   sources.forEach((source, s) => {
@@ -144,7 +150,7 @@ export function simulate(
     } else if (isConducting(component, states[component.id], supply)) {
       const va = nodeVoltages[component.nodeA] ?? 0;
       const vb = nodeVoltages[component.nodeB] ?? 0;
-      componentCurrents[component.id] = (va - vb) * conductanceOf(component);
+      componentCurrents[component.id] = (va - vb) * conductanceOf(component, states[component.id]);
     } else {
       componentCurrents[component.id] = 0;
     }
@@ -175,6 +181,14 @@ export function isDeviceFunctional(
   minLedCurrent = 0.004,
 ): boolean {
   const result = simulate(circuit, states, { powerOn: true, switchOn: true });
+  // On n'expédie qu'un appareil complet : chaque pièce remplaçable doit être
+  // présente, soudée des deux pattes, saine et dans le bon sens.
+  const incomplete = circuit.components.some((c) => {
+    if (!c.replaceable) return false;
+    const s = states[c.id];
+    return !s || !s.present || s.faulty || s.reversed || !s.soldered[0] || !s.soldered[1];
+  });
+  if (incomplete) return false;
   const leds = circuit.components.filter((c) => c.kind === "led");
   if (leds.length > 0) {
     return leds.every((led) => (result.componentCurrents[led.id] ?? 0) >= minLedCurrent);
@@ -247,9 +261,20 @@ export function measureComponent(
   if (state.faulty || !state.present) return open;
 
   if (mode === "diode") {
-    if (component.kind !== "led" || !redOnAnode) return open;
-    const vf = component.forwardVoltage ?? 2.9;
-    return { mode, value: vf, unit: "V", beep: false, display: formatVolts(vf) };
+    if (!redOnAnode) return open;
+    if (component.kind === "led") {
+      const vf = component.forwardVoltage ?? 2.9;
+      return { mode, value: vf, unit: "V", beep: false, display: formatVolts(vf) };
+    }
+    if (component.kind === "diode") {
+      const vf = component.forwardVoltage ?? 0.7;
+      return { mode, value: vf, unit: "V", beep: false, display: formatVolts(vf) };
+    }
+    if (component.kind === "transistor") {
+      // Jonction base-émetteur d'un NPN sain : ≈ 0,70 V dans le sens direct.
+      return { mode, value: 0.7, unit: "V", beep: false, display: formatVolts(0.7) };
+    }
+    return open;
   }
 
   switch (component.kind) {
@@ -258,10 +283,18 @@ export function measureComponent(
       const r = component.value;
       return { mode, value: r, unit: "Ω", beep: r < 50, display: formatOhms(r) };
     }
-    case "resistor": {
+    case "resistor":
+    case "motor":
+    case "speaker": {
+      // Bobinage de ventilateur / haut-parleur : le multimètre lit la
+      // résistance du bobinage (modèle simplifié, sans inductance).
       const r = component.value;
       return { mode, value: r, unit: "Ω", beep: r < 50, display: formatOhms(r) };
     }
+    case "capacitor":
+      // Sain, un condensateur se charge sous le multimètre puis bloque le
+      // continu : l'affichage finit en OL (modèle simplifié, sans capacimètre).
+      return open;
     default:
       return open;
   }

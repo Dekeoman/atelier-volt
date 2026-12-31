@@ -3,7 +3,19 @@
  * TypeScript pur : aucune dépendance à l'interface.
  */
 
-export type ComponentKind = "source" | "switch" | "fuse" | "resistor" | "led";
+export type ComponentKind =
+  | "source"
+  | "switch"
+  | "fuse"
+  | "resistor"
+  | "led"
+  | "capacitor"
+  | "transistor"
+  | "oscillator"
+  | "diode"
+  | "motor"
+  | "speaker"
+  | "module";
 
 /** Un composant à deux bornes reliant deux nœuds du circuit. */
 export interface CircuitComponent {
@@ -22,16 +34,33 @@ export interface CircuitComponent {
    * - led : résistance équivalente en ohms au point de fonctionnement
    *         (modèle linéarisé : Vf ≈ R_eq × I_nominal)
    * - fuse / switch fermé : résistance de contact en ohms
+   * - capacitor : capacité en µF (modèle DC simplifié : voir `resistance`)
+   * - transistor : résistance équivalente en ohms (modèle simplifié, saturé)
+   * - oscillator : fréquence du signal généré en Hz (voir `resistance`)
+   * - diode : résistance équivalente en ohms (zener simplifiée, comme la LED)
+   * - motor : résistance du bobinage en ohms (ventilateur, modèle simplifié :
+   *   pas de force contre-électromotrice, juste le bobinage)
+   * - speaker : impédance du haut-parleur en ohms (modèle simplifié résistif)
+   * - module : résistance équivalente en ohms d'une carte non remplaçable
+   *   (carte principale, carte mère, processeur : charge simplifiée)
    */
   value: number;
   /** Le joueur peut-il dessouder et remplacer ce composant ? */
   replaceable: boolean;
   /** Identifiant de la pièce de rechange compatible (voir src/data/parts.ts). */
   partId?: string;
-  /** Composant polarisé (LED) : la patte 0 est l'anode. */
+  /** Composant polarisé (LED, diode, condensateur) : la patte 0 est l'anode/+ . */
   polarized?: boolean;
-  /** Tension directe nominale d'une LED, pour le test diode (volts). */
+  /** Tension directe nominale d'une LED/diode, pour le test diode (volts). */
   forwardVoltage?: number;
+  /**
+   * Résistance DC équivalente quand `value` porte une autre grandeur :
+   * - capacitor : résistance série équivalente (ESR) en ohms. Modèle
+   *   simplifié assumé : un condensateur de liaison/filtrage sain laisse
+   *   passer le courant avec sa seule ESR ; sec/grillé, il est ouvert.
+   * - oscillator : résistance DC équivalente du module en ohms.
+   */
+  resistance?: number;
 }
 
 export interface TestPoint {

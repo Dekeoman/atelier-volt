@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { deviceById } from "../data/devices";
 import { PARTS, partById } from "../data/parts";
+import { ironHoldMs } from "../data/upgrades";
 import {
   ledCurrent,
   measureComponent,
   measureVoltage,
 } from "../engine/circuit";
+import { scopeTrace } from "../engine/signal";
 import type { MultimeterMode } from "../engine/types";
 import {
   addJournalEntry,
@@ -24,9 +26,9 @@ import {
 } from "../game/bench";
 import { playSound } from "../game/sound";
 import { consumePart, type GameState } from "../game/state";
-import { TUTORIAL_STEPS, currentStepIndex } from "../game/tutorial";
+import { currentStepIndex, lessonById } from "../game/tutorial";
 
-type Tool = "screwdriver" | "hand" | "iron" | "pump" | "multimeter";
+type Tool = "screwdriver" | "hand" | "iron" | "pump" | "multimeter" | "oscilloscope";
 
 const TOOLS: { id: Tool; label: string; icon: string; shortcut: string }[] = [
   { id: "screwdriver", label: "Tournevis", icon: "🪛", shortcut: "1" },
@@ -34,6 +36,7 @@ const TOOLS: { id: Tool; label: string; icon: string; shortcut: string }[] = [
   { id: "iron", label: "Fer à souder", icon: "🔥", shortcut: "3" },
   { id: "pump", label: "Pompe", icon: "💨", shortcut: "4" },
   { id: "multimeter", label: "Multimètre", icon: "📟", shortcut: "M" },
+  { id: "oscilloscope", label: "Oscilloscope", icon: "〰️", shortcut: "O" },
 ];
 
 const SCREW_POSITIONS = [
@@ -49,10 +52,11 @@ interface BenchProps {
   game: GameState;
   setGame: (game: GameState) => void;
   onShipped: () => void;
+  onShipFailed?: () => void;
   onExit: () => void;
 }
 
-export default function Bench({ bench, setBench, game, setGame, onShipped, onExit }: BenchProps) {
+export default function Bench({ bench, setBench, game, setGame, onShipped, onShipFailed, onExit }: BenchProps) {
   const device = deviceById(bench.deviceId);
   const [tool, setTool] = useState<Tool>("screwdriver");
   const [meterMode, setMeterMode] = useState<MultimeterMode>("voltage");
@@ -67,16 +71,21 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
   const [showDatasheet, setShowDatasheet] = useState(false);
   const [hold, setHold] = useState<{ componentId: string; leg: 0 | 1; progress: number } | null>(null);
   const [stepIndex, setStepIndex] = useState(0);
+  const [scopePoint, setScopePoint] = useState<string | null>(null);
+  const [scopeTimebase, setScopeTimebase] = useState(0); // 0 = auto (ms/div)
+  const [scopeVolts, setScopeVolts] = useState(0); // 0 = auto (V/div)
+  const scopeCanvas = useRef<HTMLCanvasElement | null>(null);
   const holdTimer = useRef<number | null>(null);
   const sound = game.settings.sound;
 
   const supply = { powerOn: bench.powerOn, switchOn: bench.switchOn };
   const glow = ledCurrent(device.circuit, bench.components, supply, "D1");
   const isLesson = bench.kind === "lesson";
+  const lesson = lessonById(bench.lessonId);
 
   useEffect(() => {
-    if (isLesson) setStepIndex((i) => currentStepIndex(bench, i));
-  }, [bench, isLesson]);
+    if (isLesson) setStepIndex((i) => currentStepIndex(bench, i, lesson.steps));
+  }, [bench, isLesson, lesson.steps]);
 
   const update = useCallback(
     (next: BenchState) => setBench(next),
@@ -90,8 +99,14 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
 
   // --- Multimètre -----------------------------------------------------------
   const clickTestPoint = (testPointId: string) => {
+    if (tool === "oscilloscope") {
+      setScopePoint(testPointId);
+      playSound("click", sound);
+      say(`Sonde de l'oscilloscope sur ${testPointId}. Regarde la trace sous l'établi.`);
+      return;
+    }
     if (tool !== "multimeter") {
-      say("Prends le multimètre (touche M) pour mesurer aux points de test.");
+      say("Prends le multimètre (touche M) ou l'oscilloscope (touche O) pour mesurer aux points de test.");
       return;
     }
     if (meterMode !== "voltage") {
@@ -109,9 +124,15 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
         next.red,
         next.black,
       );
+      const expected = game.upgrades.includes("multimetre-pro")
+        ? device.datasheet.expected.find((row) => row.testPoint === next.red)
+        : undefined;
+      const blackIsGround =
+        device.circuit.testPoints.find((tp) => tp.id === next.black)?.node ===
+        device.circuit.groundNode;
       update(
         addJournalEntry(bench, {
-          text: `Tension ${next.red} − ${next.black} : ${measurement.display}`,
+          text: `Tension ${next.red} − ${next.black} : ${measurement.display}${expected && blackIsGround ? ` (fiche : ${expected.range})` : ""}`,
           display: measurement.display,
           mode: "voltage",
           red: next.red,
@@ -165,7 +186,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
     if (!state?.present) return;
     const startedAt = Date.now();
     const tick = () => {
-      const progress = Math.min(1, (Date.now() - startedAt) / 900);
+      const progress = Math.min(1, (Date.now() - startedAt) / ironHoldMs(game.upgrades));
       setHold({ componentId, leg, progress });
       if (progress >= 1) {
         stopHold();
@@ -258,6 +279,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
     const check = checkShip(bench);
     if (!check.ok) {
       playSound("error", sound);
+      onShipFailed?.();
       say(check.reason);
       return;
     }
@@ -276,6 +298,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
         case "3": setTool("iron"); break;
         case "4": setTool("pump"); break;
         case "m": setTool("multimeter"); break;
+        case "o": setTool("oscilloscope"); break;
         case "f": setShowDatasheet((v) => !v); break;
         case " ":
           event.preventDefault();
@@ -289,6 +312,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
   }, [bench, update]);
 
   const traces = useMemo(() => {
+    if (device.wires) return device.wires;
     const l = device.layout;
     const ids = device.circuit.components.map((c) => c.id);
     const chain = ids
@@ -304,7 +328,10 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
       `${led.legs[0].x},${led.legs[0].y}`,
     ].join(" ");
     const ground = `${led.legs[1].x},${led.legs[1].y} ${led.legs[1].x},330 ${source.legs[1].x},330 ${source.legs[1].x},${source.legs[1].y}`;
-    return { top, ground };
+    return [
+      { points: top, ground: false },
+      { points: ground, ground: true },
+    ];
   }, [device]);
 
   const renderComponent = (componentId: string) => {
@@ -316,7 +343,13 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
     if (!state.present) {
       return (
         <g key={componentId} className="slot-empty" onClick={() => clickComponent(componentId)}>
-          <rect x={x - 42} y={y - 30} width={84} height={60} rx={10} />
+          <rect
+            x={layout.vertical ? x - 30 : x - 42}
+            y={layout.vertical ? y - 42 : y - 30}
+            width={layout.vertical ? 60 : 84}
+            height={layout.vertical ? 84 : 60}
+            rx={10}
+          />
           <text x={x} y={y - 4} className="slot-label">{componentId}</text>
           <text x={x} y={y + 16} className="slot-hint">emplacement vide</text>
         </g>
@@ -343,7 +376,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
               x2={x + 22} y2={bench.switchOn ? y + 8 : y - 12}
               className="switch-lever"
             />
-            <text x={x} y={y + 40} className="comp-value">{bench.switchOn ? "marche" : "arrêt"}</text>
+            <text x={x} y={y + 19} className="comp-value switch-state">{bench.switchOn ? "marche" : "arrêt"}</text>
           </>
         );
         break;
@@ -365,6 +398,89 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
           </>
         );
         break;
+      case "capacitor":
+        body = (
+          <>
+            <rect x={x - 24} y={y - 30} width={48} height={60} rx={10} className="capacitor-body" />
+            <rect x={x - 24} y={y - 30} width={48} height={12} rx={6} className="capacitor-top" />
+            <text x={x} y={y + 8} className="comp-symbol">{state.reversed ? "−" : "+"}</text>
+            {!layout.hideValue && <text x={x} y={y + 52} className="comp-value">{component.value} µF</text>}
+          </>
+        );
+        break;
+      case "transistor":
+        body = (
+          <>
+            <circle cx={x} cy={y} r={28} className="transistor-body" />
+            <line x1={x} y1={y - 16} x2={x} y2={y + 16} className="transistor-bar" />
+            <line x1={x} y1={y - 8} x2={x + 16} y2={y - 18} className="transistor-leg" />
+            <line x1={x} y1={y + 8} x2={x + 16} y2={y + 18} className="transistor-leg" />
+            <text x={x - 13} y={y + 5} className="comp-value">B</text>
+          </>
+        );
+        break;
+      case "oscillator":
+        body = (
+          <>
+            <rect x={x - 34} y={y - 26} width={68} height={52} rx={10} className="oscillator-body" />
+            <polyline
+              points={`${x - 22},${y + 6} ${x - 12},${y - 10} ${x - 2},${y + 6} ${x + 8},${y - 10} ${x + 18},${y + 6}`}
+              className="oscillator-wave"
+            />
+            {!layout.vertical && <text x={x} y={y + 44} className="comp-value">{component.value} Hz</text>}
+          </>
+        );
+        break;
+      case "diode":
+        body = (
+          <>
+            <polygon points={`${x - 20},${y - 18} ${x - 20},${y + 18} ${x + 14},${y}`} className="diode-body" />
+            <line x1={x + 16} y1={y - 20} x2={x + 16} y2={y + 20} className="diode-bar" />
+            {!layout.vertical && <text x={x} y={y + 44} className="comp-value">{state.reversed ? "anode →" : "← anode"}</text>}
+          </>
+        );
+        break;
+      case "motor":
+        body = (
+          <>
+            <circle cx={x} cy={y} r={34} className="motor-body" />
+            {[0, 72, 144, 216, 288].map((angle) => (
+              <ellipse
+                key={angle}
+                cx={x} cy={y - 17} rx={8} ry={16}
+                className="motor-blade"
+                transform={`rotate(${angle} ${x} ${y})`}
+              />
+            ))}
+            <circle cx={x} cy={y} r={7} className="motor-hub" />
+          </>
+        );
+        break;
+      case "speaker":
+        body = (
+          <>
+            <polygon
+              points={`${x - 30},${y - 12} ${x - 8},${y - 12} ${x + 22},${y - 30} ${x + 22},${y + 30} ${x - 8},${y + 12} ${x - 30},${y + 12}`}
+              className="speaker-body"
+            />
+            <path d={`M ${x + 30} ${y - 14} Q ${x + 42} ${y} ${x + 30} ${y + 14}`} className="speaker-wave" />
+          </>
+        );
+        break;
+      case "module":
+        body = (
+          <>
+            <rect x={x - 36} y={y - 26} width={72} height={52} rx={8} className="module-body" />
+            {[-24, -8, 8, 24].map((dx) => (
+              <line key={dx} x1={x + dx} y1={y - 26} x2={x + dx} y2={y - 34} className="module-pin" />
+            ))}
+            {[-24, -8, 8, 24].map((dx) => (
+              <line key={dx} x1={x + dx} y1={y + 26} x2={x + dx} y2={y + 34} className="module-pin" />
+            ))}
+            <text x={x} y={y + 6} className="module-chip">▦</text>
+          </>
+        );
+        break;
       case "led": {
         const lit = glow > 0.004;
         body = (
@@ -372,7 +488,9 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
             {lit && <circle cx={x} cy={y} r={52} className="led-halo" />}
             <circle cx={x} cy={y} r={30} className={lit ? "led-body lit" : "led-body"} />
             <text x={x} y={y + 7} className="comp-symbol">{state.reversed ? "−" : "+"}</text>
-            <text x={x + 40} y={y - 34} className="comp-value">{state.reversed ? "anode ↓" : "anode ↑"}</text>
+            {!layout.vertical && (
+              <text x={x > 620 ? x - 48 : x + 40} y={y - 34} className="comp-value">{state.reversed ? "anode ↓" : "anode ↑"}</text>
+            )}
           </>
         );
         break;
@@ -382,9 +500,15 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
     return (
       <g key={componentId}>
         <g className="component" onClick={() => clickComponent(componentId)}>
-          {body}
-          <text x={x} y={y - 62} className="comp-label">{componentId}</text>
-          <text x={x} y={y + 78} className="comp-name">{component.label}</text>
+          {layout.vertical ? (
+            <g transform={`rotate(90 ${x} ${y})`}>{body}</g>
+          ) : (
+            body
+          )}
+          <text x={x + (layout.labelDx ?? 0)} y={y + (layout.labelDy ?? -62)} textAnchor={layout.labelAnchorEnd ? "end" : undefined} className="comp-label">{componentId}</text>
+          {!layout.hideName && (
+            <text x={x + (layout.nameDx ?? 0)} y={y + (layout.nameDy ?? 78)} textAnchor={layout.labelAnchorEnd ? "end" : undefined} className="comp-name">{component.label}</text>
+          )}
         </g>
         {component.replaceable &&
           layout.legs.map((leg, legIndex) => {
@@ -415,15 +539,87 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
     );
   };
 
-  const currentStep = isLesson ? TUTORIAL_STEPS[stepIndex] : undefined;
+
+  // --- Oscilloscope ---------------------------------------------------------
+  const scopeWindowSeconds = (() => {
+    if (scopeTimebase > 0) return (scopeTimebase * 10) / 1000;
+    const freq = device.signal?.frequencyHz ?? 0;
+    return freq > 0 ? 3 / freq : 0.01;
+  })();
+  const trace = scopePoint
+    ? scopeTrace(device.circuit, device.signal, bench.components, supply, scopePoint, scopeWindowSeconds)
+    : null;
+  const scopeVoltsPerDiv =
+    scopeVolts > 0
+      ? scopeVolts
+      : Math.max(0.5, Math.ceil(((Math.abs(trace?.dcOffset ?? 0) + (trace?.amplitude ?? 0)) / 3.5) * 2) / 2);
+
+  useEffect(() => {
+    if (tool !== "oscilloscope" || !trace) return;
+    const canvas = scopeCanvas.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let raf = 0;
+    const draw = (now: number) => {
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.fillStyle = "#0a1f14";
+      ctx.fillRect(0, 0, w, h);
+      // Graticule 10 × 8 divisions.
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.25)";
+      ctx.lineWidth = 1;
+      for (let i = 1; i < 10; i++) {
+        ctx.beginPath(); ctx.moveTo((w / 10) * i, 0); ctx.lineTo((w / 10) * i, h); ctx.stroke();
+      }
+      for (let i = 1; i < 8; i++) {
+        ctx.beginPath(); ctx.moveTo(0, (h / 8) * i); ctx.lineTo(w, (h / 8) * i); ctx.stroke();
+      }
+      // Trace : défilement léger sauf en qualité rapide.
+      const shift = game.settings.quality === "rapide" ? 0 : (now / 900) % 1;
+      ctx.strokeStyle = trace.status === "degraded" ? "#fbbf24" : "#4ade80";
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = ctx.strokeStyle;
+      ctx.shadowBlur = 6;
+      ctx.beginPath();
+      trace.points.forEach((point, i) => {
+        const x = (((i / (trace.points.length - 1)) + shift) % 1) * w;
+        const y = h / 2 - (point.v / scopeVoltsPerDiv) * (h / 8);
+        if (i === 0 || x < 2) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      if (game.settings.quality !== "rapide") raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool, scopePoint, bench, scopeTimebase, scopeVolts, game.settings.quality]);
+
+  const recordScope = () => {
+    if (!trace || !scopePoint) return;
+    playSound("click", sound);
+    update(
+      addJournalEntry(bench, {
+        text: `Oscilloscope ${scopePoint} : ${trace.summary.split(" : ")[1] ?? trace.summary}`,
+        display: trace.status,
+        mode: "scope",
+        red: scopePoint,
+        value: trace.amplitude,
+      }),
+    );
+  };
+
+  const currentStep = isLesson ? lesson.steps[stepIndex] : undefined;
 
   return (
     <div className="bench-layout">
       {isLesson && (
         <aside className="panel guide">
-          <h2>Leçon — Les gestes de l'atelier</h2>
+          <h2>{lesson.chapter} — {lesson.title}</h2>
           <ol>
-            {TUTORIAL_STEPS.map((step, i) => (
+            {lesson.steps.map((step, i) => (
               <li key={step.id} className={i < stepIndex ? "done" : i === stepIndex ? "current" : ""}>
                 <span className="step-check">{i < stepIndex ? "✓" : i + 1}</span>
                 <div>
@@ -443,7 +639,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
             <p className="muted">
               {isLesson
                 ? "Leçon guidée"
-                : `Client : ${bench.mission?.clientName} — « ${bench.mission?.symptom} » (${bench.mission?.price} €)`}
+                : `${bench.mission?.clientAvatar ?? "🧑"} ${bench.mission?.clientName}${bench.mission?.clientJob ? ` (${bench.mission.clientJob})` : ""} — « ${bench.mission?.symptom} » (${bench.mission?.price} €)`}
             </p>
           </div>
           <div className="bench-actions">
@@ -469,8 +665,19 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
         <div className="board-wrap panel">
           <svg viewBox="0 0 760 460" className="board" role="img" aria-label={`Circuit de ${device.name}`}>
             <rect x={30} y={40} width={700} height={380} rx={24} className="pcb" />
-            <polyline points={traces.top} className="trace" />
-            <polyline points={traces.ground} className="trace ground" />
+            {device.stages?.map((stage) => (
+              <g key={stage.label} className="stage-zone">
+                <rect x={stage.x} y={stage.y} width={stage.w} height={stage.h} rx={14} />
+                <text x={stage.x + stage.w / 2} y={stage.y + stage.h - 8} textAnchor="middle">{stage.label}</text>
+              </g>
+            ))}
+            {traces.map((wire, i) => (
+              <polyline
+                key={i}
+                points={wire.points}
+                className={wire.ground ? "trace ground" : "trace"}
+              />
+            ))}
             {device.circuit.components.map((c) => renderComponent(c.id))}
             {device.circuit.testPoints.map((tp) => {
               const pos = device.testPointLayout[tp.id];
@@ -485,6 +692,43 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
             {bench.coverClosed && (
               <g className="cover" onClick={clickCover}>
                 <rect x={30} y={40} width={700} height={380} rx={24} fill={device.shellColor} className="cover-body" />
+                {device.coverArt === "tv" && (
+                  <g className="cover-art">
+                    <rect x={180} y={80} width={400} height={220} rx={14} />
+                    <line x1={380} y1={300} x2={380} y2={336} />
+                    <line x1={310} y1={340} x2={450} y2={340} />
+                  </g>
+                )}
+                {device.coverArt === "pc" && (
+                  <g className="cover-art">
+                    <rect x={290} y={66} width={180} height={300} rx={16} />
+                    <circle cx={380} cy={150} r={44} />
+                    <circle cx={380} cy={150} r={10} />
+                    <line x1={320} y1={252} x2={440} y2={252} />
+                    <line x1={320} y1={282} x2={440} y2={282} />
+                    <circle cx={380} cy={326} r={9} />
+                  </g>
+                )}
+                {device.coverArt === "console" && (
+                  <g className="cover-art">
+                    <rect x={170} y={130} width={420} height={150} rx={70} />
+                    <line x1={245} y1={205} x2={305} y2={205} />
+                    <line x1={275} y1={175} x2={275} y2={235} />
+                    <circle cx={490} cy={185} r={17} />
+                    <circle cx={535} cy={222} r={17} />
+                    <circle cx={380} cy={205} r={10} />
+                  </g>
+                )}
+                {device.coverArt === "printer" && (
+                  <g className="cover-art">
+                    <rect x={250} y={78} width={260} height={120} rx={8} />
+                    <rect x={170} y={188} width={420} height={110} rx={18} />
+                    <rect x={255} y={292} width={250} height={74} rx={8} />
+                    <line x1={290} y1={322} x2={470} y2={322} />
+                    <line x1={290} y1={344} x2={430} y2={344} />
+                    <circle cx={540} cy={222} r={9} />
+                  </g>
+                )}
                 <text x={380} y={215} className="cover-title">{device.name}</text>
                 <text x={380} y={248} className="cover-hint">
                   {bench.screws.some(Boolean)
@@ -507,8 +751,8 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
               )}
             {!bench.coverClosed && (
               <g className="cover-aside" onClick={clickCover}>
-                <rect x={560} y={368} width={150} height={44} rx={12} fill={device.shellColor} />
-                <text x={635} y={395} className="cover-aside-label">Remettre la coque</text>
+                <rect x={560} y={device.stages ? 48 : 368} width={150} height={44} rx={12} fill={device.shellColor} />
+                <text x={635} y={device.stages ? 75 : 395} className="cover-aside-label">Remettre la coque</text>
               </g>
             )}
           </svg>
@@ -520,7 +764,7 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
                 <h2>Réparation expédiée !</h2>
                 <p>
                   {isLesson
-                    ? "Tu maîtrises les gestes de l'atelier. À toi les demandes clients !"
+                    ? "Leçon réussie. À toi les demandes clients !"
                     : `${bench.mission?.clientName} récupère un appareil qui fonctionne. +${bench.mission?.price} €, réputation en hausse.`}
                 </p>
                 <button className="btn primary big" onClick={onExit}>
@@ -603,6 +847,45 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
             )}
           </div>
         )}
+
+        {tool === "oscilloscope" && (
+          <div className="panel scope-panel">
+            <div className="scope-head">
+              <strong>〰️ Oscilloscope</strong>
+              <span className="muted">
+                {scopePoint
+                  ? `Sonde sur ${scopePoint} — ${trace?.summary}`
+                  : "Clique un point de test (TP) sur la carte pour y poser la sonde."}
+              </span>
+            </div>
+            <canvas ref={scopeCanvas} width={720} height={260} className="scope-screen" />
+            <div className="scope-controls">
+              <label>
+                Base de temps
+                <select value={scopeTimebase} onChange={(e) => setScopeTimebase(Number(e.target.value))}>
+                  <option value={0}>Auto</option>
+                  <option value={0.1}>0,1 ms/div</option>
+                  <option value={0.5}>0,5 ms/div</option>
+                  <option value={1}>1 ms/div</option>
+                  <option value={5}>5 ms/div</option>
+                </select>
+              </label>
+              <label>
+                Calibre vertical
+                <select value={scopeVolts} onChange={(e) => setScopeVolts(Number(e.target.value))}>
+                  <option value={0}>Auto ({scopeVoltsPerDiv.toString().replace(".", ",")} V/div)</option>
+                  <option value={0.5}>0,5 V/div</option>
+                  <option value={1}>1 V/div</option>
+                  <option value={2}>2 V/div</option>
+                  <option value={5}>5 V/div</option>
+                </select>
+              </label>
+              <button className="btn primary" disabled={!trace} onClick={recordScope}>
+                Enregistrer dans le journal
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       <aside className="bench-side">
@@ -635,13 +918,13 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
                 className={!placeReversed ? "chip active" : "chip"}
                 onClick={() => setPlaceReversed(false)}
               >
-                Anode ↑ (vers R1)
+                Patte + ↑
               </button>
               <button
                 className={placeReversed ? "chip active" : "chip"}
                 onClick={() => setPlaceReversed(true)}
               >
-                Anode ↓
+                Patte + ↓
               </button>
             </div>
           )}
@@ -720,6 +1003,12 @@ export default function Bench({ bench, setBench, game, setGame, onShipped, onExi
                 ))}
               </tbody>
             </table>
+            {device.signal && (
+              <>
+                <h3>Signal à l'oscilloscope (touche O)</h3>
+                <p>{device.signal.description}</p>
+              </>
+            )}
             <h3>Conseils</h3>
             <ul>
               {device.datasheet.tips.map((tip) => (

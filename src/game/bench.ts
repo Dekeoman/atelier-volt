@@ -11,7 +11,7 @@ import type { Mission } from "./state";
 export interface JournalEntry {
   text: string;
   display: string;
-  mode: "voltage" | "resistance" | "diode";
+  mode: "voltage" | "resistance" | "diode" | "scope";
   red?: string;
   black?: string;
   targetComponentId?: string;

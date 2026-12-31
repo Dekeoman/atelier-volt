@@ -1,6 +1,6 @@
 [package]
 name = "atelier-volt"
-version = "0.1.0"
+version = "0.2.0"
 description = "Atelier Volt — jeu de réparation électronique pour Windows"
 authors = ["De-keoma"]
 edition = "2021"
