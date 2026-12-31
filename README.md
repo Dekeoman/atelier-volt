@@ -11,7 +11,15 @@ Les tensions ne sont pas truquées : un moteur de simulation calcule le circuit 
 analyse nodale, donc les mesures racontent vraiment où se trouve la panne — exactement
 comme sur un vrai établi, avec la loi d'Ohm en fil rouge.
 
-> Capture d'écran : à venir (v0.1 en cours de finition).
+## ⬇️ Télécharger le jeu
+
+**[Télécharger Atelier Volt pour Windows](https://github.com/Dekeoman/atelier-volt/releases/latest)**
+— sur la page de la dernière version, prends le fichier **.exe** dans la section
+**Assets**, lance-le et suis l'installation. Aucun compte GitHub nécessaire.
+
+Windows peut afficher un avertissement « éditeur inconnu » : clique sur
+**Informations complémentaires**, puis **Exécuter quand même**. L'installateur
+n'est pas encore signé numériquement, c'est normal pour une première version.
 
 ## Ce qu'il y a dans la v0.1
 
